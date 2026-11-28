@@ -1,0 +1,5 @@
+add_subdirectory(common)
+add_subdirectory(preview)
+add_subdirectory(providers)
+add_subdirectory(core)
+add_subdirectory(host)

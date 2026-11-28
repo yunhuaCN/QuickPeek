@@ -1,0 +1,34 @@
+# Build output
+/build/
+/out/
+/artifacts/
+CMakeUserPresets.json
+*.user
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.sln.DotSettings.user
+
+# Compiled
+*.obj
+*.pdb
+*.ilk
+*.ipdb
+*.iobj
+*.lib
+*.exp
+*.dll
+*.exe
+*.msi
+*.wixpdb
+
+# Runtime
+*.log
+*.dmp
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
