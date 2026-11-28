@@ -1,14 +1,16 @@
 #include "selection.h"
 
-#include <exdisp.h>
-#include <imm.h>
-#include <shlguid.h>
+// IShellWindows lives in exdisp.h; shlguid.h re-includes shldisp.h, which
+// redefines the shell dispinterfaces against a different base, so it is kept
+// out of this TU on purpose. exdisp.h must come after shobjidl.h: the
+// `interface` macro it relies on is defined by the OBJIDL headers.
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <exdisp.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
-#include <cwctype>
 
 #include "qpk/common/log.h"
 #include "qpk/common/strings.h"
@@ -19,15 +21,20 @@ namespace qpk::core {
 namespace {
 
 constexpr std::array<const wchar_t*, 8> kSupportedClasses = {
-    L"CabinetWClass",   // Explorer window
-    L"ExploreWClass",   // legacy Explorer
-    L"Progman",         // desktop
-    L"WorkerW",         // desktop underwallpaper host
-    L"#32770",          // modern/legacy file dialogs
-    L"TTOTAL_CMD",      // Total Commander
-    L"ThunderRT6FormDC",// XYplorer
-    L"ApplicationFrameWindow",  // Files (WinUI)
+    L"CabinetWClass",          // Explorer window
+    L"ExploreWClass",          // legacy Explorer
+    L"Progman",                // desktop
+    L"WorkerW",                // desktop wallpaper host
+    L"#32770",                 // common file dialogs
+    L"TTOTAL_CMD",             // Total Commander
+    L"ThunderRT6FormDC",       // XYplorer
+    L"ApplicationFrameWindow", // Files (WinUI)
 };
+
+// SID_STopLevelBrowser, fixed shell service id; declared locally to avoid
+// pulling shlguid.h (and its shldisp.h conflict) into this translation unit.
+constexpr GUID kSidTopLevelBrowser = {
+    0x4C96BE40, 0x915C, 0x11CF, {0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37}};
 
 std::wstring ClassNameOf(HWND hwnd) {
   wchar_t buffer[256]{};
@@ -35,13 +42,7 @@ std::wstring ClassNameOf(HWND hwnd) {
   return buffer;
 }
 
-bool IsEditLikeClass(const std::wstring& class_name) {
-  return class_name == L"Edit" || class_name == L"RichEdit20W" ||
-         class_name == L"RichEdit50W" || class_name == L"RICHEDIT60W" ||
-         class_name == L"Scintilla";
-}
-
-// Reads the item path from the folder view item at `index`.
+// Reads the filesystem path of the folder-view item at `index`.
 std::wstring PathOfItem(IFolderView2* view, int index) {
   PITEMID_CHILD pidl = nullptr;
   if (FAILED(view->Item(index, &pidl)) || pidl == nullptr) return {};
@@ -69,41 +70,6 @@ bool IsSupportedHostWindow(HWND hwnd) {
   return false;
 }
 
-bool ShouldPassThroughKeyboard(HWND foreground) {
-  // Input method composition in progress: never steal the key.
-  if (ImmGetContext(foreground) != nullptr) {
-    HIMC context = ImmGetContext(foreground);
-    const BOOL open = ImmGetOpenStatus(context);
-    ImmReleaseContext(foreground, context);
-    if (open) return true;
-  }
-
-  // Focused element inside the foreground window.
-  const DWORD thread = GetWindowThreadProcessId(foreground, nullptr);
-  GUITHREADINFO info{};
-  info.cbSize = sizeof(info);
-  if (GetGUIThreadInfo(thread, &info) && info.hwndFocus != nullptr) {
-    if (IsEditLikeClass(ClassNameOf(info.hwndFocus))) return true;
-
-    // UIA password/edit check is intentionally deferred to the Core milestone
-    // that owns the UIA adapter; class-name check covers the common cases.
-  }
-
-  // Fullscreen games and presentation mode.
-  QUNS_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
-  if (SUCCEEDED(SHQueryUserNotificationState(&state)) &&
-      (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)) {
-    return true;
-  }
-
-  // Modifier combinations belong to the user, not to the preview.
-  if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 || GetKeyState(VK_LWIN) < 0 ||
-      GetKeyState(VK_RWIN) < 0) {
-    return true;
-  }
-  return false;
-}
-
 std::optional<SelectionResult> ReadExplorerSelection(HWND foreground) {
   ComPtr<IShellWindows> shell_windows;
   if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
@@ -111,29 +77,43 @@ std::optional<SelectionResult> ReadExplorerSelection(HWND foreground) {
     return std::nullopt;
   }
 
-  VARIANT location{};
-  VariantInit(&location);
-  location.vt = VT_I4;
-  location.lVal = reinterpret_cast<long>(foreground);
-  VARIANT root{};
-  VariantInit(&root);
+  long count = 0;
+  if (FAILED(shell_windows->get_Count(&count)) || count <= 0) return std::nullopt;
 
-  long found_hwnd = 0;
-  ComPtr<IDispatch> dispatch;
-  if (FAILED(shell_windows->FindWindowSW(&location, &root, SWC_BROWSER, &found_hwnd,
-                                         SWFO_NEEDDISPATCH, &dispatch)) ||
-      dispatch == nullptr) {
-    return std::nullopt;
-  }
-
-  ComPtr<IServiceProvider> service_provider;
-  if (FAILED(dispatch.As(&service_provider))) return std::nullopt;
-
+  // Match the foreground window by its owning shell view instead of passing
+  // the HWND through FindWindowSW: that API carries the handle in a `long`,
+  // which truncates a 64-bit HWND.
   ComPtr<IShellBrowser> browser;
-  if (FAILED(service_provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) ||
-      browser == nullptr) {
-    return std::nullopt;
+  for (long i = 0; i < count; ++i) {
+    VARIANT index{};
+    VariantInit(&index);
+    index.vt = VT_I4;
+    index.lVal = i;
+
+    ComPtr<IDispatch> dispatch;
+    if (FAILED(shell_windows->Item(index, &dispatch)) || dispatch == nullptr) continue;
+
+    ComPtr<IServiceProvider> service_provider;
+    if (FAILED(dispatch.As(&service_provider))) continue;
+
+    ComPtr<IShellBrowser> candidate;
+    if (FAILED(service_provider->QueryService(kSidTopLevelBrowser, IID_PPV_ARGS(&candidate)))) {
+      continue;
+    }
+
+    ComPtr<IShellView> shell_view;
+    if (FAILED(candidate->QueryActiveShellView(&shell_view)) || shell_view == nullptr) continue;
+
+    ComPtr<IOleWindow> ole_window;
+    if (SUCCEEDED(shell_view.As(&ole_window))) {
+      HWND view_hwnd = nullptr;
+      if (SUCCEEDED(ole_window->GetWindow(&view_hwnd)) && view_hwnd == foreground) {
+        browser = candidate;
+        break;
+      }
+    }
   }
+  if (browser == nullptr) return std::nullopt;
 
   ComPtr<IShellView> shell_view;
   if (FAILED(browser->QueryActiveShellView(&shell_view)) || shell_view == nullptr) {
@@ -149,20 +129,18 @@ std::optional<SelectionResult> ReadExplorerSelection(HWND foreground) {
     result.marked_index = marked;
   }
 
-  int count = 0;
-  if (FAILED(folder_view->ItemCount(SVGIO_ALLVIEW, &count)) || count <= 0) return std::nullopt;
-
-  // Guard against absurd folders; the preview only needs neighbours for arrow
-  // key navigation, and the Host re-reads the list on selection change.
-  count = (std::min)(count, 4096);
-  for (int i = 0; i < count; ++i) {
+  int view_count = 0;
+  if (FAILED(folder_view->ItemCount(SVGIO_ALLVIEW, &view_count)) || view_count <= 0) {
+    return std::nullopt;
+  }
+  // Only neighbours for arrow-key navigation are needed; keep the list small.
+  view_count = (std::min)(view_count, 4096);
+  for (int i = 0; i < view_count; ++i) {
     std::wstring path = PathOfItem(folder_view.Get(), i);
     if (!path.empty()) result.items.push_back(std::move(path));
   }
   if (result.items.empty()) return std::nullopt;
-  if (result.marked_index >= static_cast<int>(result.items.size())) {
-    result.marked_index = 0;
-  }
+  if (result.marked_index >= static_cast<int>(result.items.size())) result.marked_index = 0;
   return result;
 }
 

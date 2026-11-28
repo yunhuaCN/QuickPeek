@@ -1,74 +1,153 @@
 // QuickPeek.Core: tray resident process. Owns the global space hook, resolves
-// the Explorer selection and launches the sandboxed preview Host.
-//
-// Skeleton scope: hook -> selection -> host process. The handle-passing IPC
-// broker lands with the core integration milestone (docs/adr/0003-ipc.md).
+// the Explorer selection and schedules the sandboxed preview Host through the
+// Broker. The Core holds no decoder and caches no file content.
 
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>
 
-#include "host_launcher.h"
+#include <cstdio>
+#include <optional>
+#include <string>
+
+#include "broker.h"
+#include "config.h"
+#include "qpk/common/error_code.h"
 #include "qpk/common/log.h"
 #include "qpk/common/strings.h"
 #include "selection.h"
+#include "selection_hooks.h"
+#include "tray.h"
 
 namespace {
 
-constexpr UINT kMsgSpaceDown = WM_APP + 1;
-constexpr UINT kMsgSpaceUp = WM_APP + 2;
-constexpr UINT kMsgTray = WM_APP + 3;
-constexpr UINT kTimerFocus = 1;
-constexpr UINT kTrayId = 1;
+constexpr UINT kMsgEscape = WM_APP + 1;
+constexpr UINT kMsgTray = WM_APP + 2;
+constexpr UINT kMsgArrow = WM_APP + 3;
+constexpr UINT kPollTimer = 1;
+constexpr UINT kSelectionTimer = 2;
+constexpr UINT kSpaceTimer = 3;
+constexpr UINT kPollIntervalMs = 120;
+constexpr UINT kSelectionDebounceMs = 100;
+constexpr UINT kSpaceDebounceMs = 80;
 
-HWND g_message_window = nullptr;
+qpk::core::Broker g_broker;
+qpk::core::Settings g_settings;
+qpk::core::Tray g_tray;
+
+HWND g_window = nullptr;
 HHOOK g_keyboard_hook = nullptr;
-NOTIFYICONDATAW g_tray{};
-bool g_space_down = false;
 bool g_paused = false;
+bool g_preview_open = false;
+bool g_space_held = false;
+HWND g_foreground_at_open = nullptr;
+std::optional<qpk::core::SelectionResult> g_current_selection;
+std::optional<qpk::core::SelectionResult> g_pending_selection;
+int g_poll_ticks = 0;
 
-void ShowBalloon(const wchar_t* text) {
-  g_tray.uFlags = NIF_INFO;
-  wcscpy_s(g_tray.szInfoTitle, L"QuickPeek");
-  wcscpy_s(g_tray.szInfo, text);
-  g_tray.dwInfoFlags = NIIF_INFO;
-  Shell_NotifyIconW(NIM_MODIFY, &g_tray);
+void OpenDirectory(const std::wstring& directory) {
+  ShellExecuteW(nullptr, L"open", directory.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-void BuildTrayMenu(HMENU menu) {
-  AppendMenuW(menu, MF_STRING | (g_paused ? MF_CHECKED : 0), 1, L"暂停预览");
-  AppendMenuW(menu, MF_STRING, 2, L"打开设置");
-  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, 3, L"退出");
+void ClosePreview(qpk::ipc::CloseReason reason) {
+  g_broker.ClosePreview(reason);
+  g_preview_open = false;
+  g_current_selection.reset();
+  g_pending_selection.reset();
+  KillTimer(g_window, kSelectionTimer);
+}
+
+void OpenCurrentSelection() {
+  const HWND foreground = GetForegroundWindow();
+  auto selection = qpk::core::ReadExplorerSelection(foreground);
+  if (!selection || selection->items.empty()) {
+    g_tray.ShowBalloon(L"先选中一个文件");
+    return;
+  }
+  const std::wstring& path =
+      selection->items[static_cast<size_t>(selection->marked_index)];
+
+  uint32_t seq = 0;
+  qpk::ErrorCode code = qpk::ErrorCode::Ok;
+  if (!g_broker.OpenPreview(path, seq, code)) {
+    const auto presentation =
+        qpk::GetErrorPresentation(code, g_settings.language == L"zh");
+    g_tray.ShowBalloon(presentation.primary);
+    return;
+  }
+  g_current_selection = std::move(selection);
+  g_foreground_at_open = foreground;
+  g_preview_open = true;
+}
+
+void CheckSelectionChange(HWND foreground) {
+  auto fresh = qpk::core::ReadExplorerSelection(foreground);
+  if (!fresh) return;
+  const bool changed = !g_current_selection ||
+                       fresh->items != g_current_selection->items ||
+                       fresh->marked_index != g_current_selection->marked_index;
+  if (changed) {
+    g_pending_selection = std::move(fresh);
+    KillTimer(g_window, kSelectionTimer);
+    SetTimer(g_window, kSelectionTimer, kSelectionDebounceMs, nullptr);
+  }
+}
+
+void ReopenPendingSelection() {
+  if (!g_pending_selection || !g_preview_open) return;
+  g_current_selection = g_pending_selection;
+  g_pending_selection.reset();
+  const std::wstring& path =
+      g_current_selection->items[static_cast<size_t>(g_current_selection->marked_index)];
+  uint32_t seq = 0;
+  qpk::ErrorCode code = qpk::ErrorCode::Ok;
+  g_broker.OpenPreview(path, seq, code);
 }
 
 LRESULT CALLBACK LowLevelKeyboard(int code, WPARAM wparam, LPARAM lparam) {
-  if (code != HC_ACTION || g_paused || g_message_window == nullptr) {
+  if (code != HC_ACTION || g_window == nullptr) {
+    return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
+  }
+  const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+  const bool down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
+  const bool up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
+
+  if (info->vkCode == VK_ESCAPE) {
+    if (g_preview_open) {
+      PostMessageW(g_window, kMsgEscape, 0, 0);
+      return 1;
+    }
     return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
   }
 
-  const KBDLLHOOKSTRUCT* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
-  if (info->vkCode != VK_SPACE) return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
+  if ((info->vkCode == VK_LEFT || info->vkCode == VK_RIGHT) && g_preview_open) {
+    PostMessageW(g_window, kMsgArrow, info->vkCode, 0);
+    return 1;
+  }
 
-  const bool down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
-  const bool up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
+  if (info->vkCode != VK_SPACE) {
+    return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
+  }
   if (!down && !up) return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
 
   const HWND foreground = GetForegroundWindow();
-  if (!qpk::core::IsSupportedHostWindow(foreground)) {
-    return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
-  }
-  if (qpk::core::ShouldPassThroughKeyboard(foreground)) {
+  if (g_paused || !qpk::core::IsSupportedHostWindow(foreground) ||
+      qpk::core::ShouldPassThroughKeyboard(foreground)) {
     return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
   }
 
-  if (down && !g_space_down) {
-    g_space_down = true;
-    PostMessageW(g_message_window, kMsgSpaceDown, 0, 0);
-    return 1;  // swallow so the shell does not see the space
+  if (down && !g_space_held) {
+    g_space_held = true;
+    KillTimer(g_window, kSpaceTimer);
+    SetTimer(g_window, kSpaceTimer, kSpaceDebounceMs, nullptr);
+    return 1;
   }
-  if (up && g_space_down) {
-    g_space_down = false;
-    PostMessageW(g_message_window, kMsgSpaceUp, 0, 0);
+  if (up && g_space_held) {
+    g_space_held = false;
+    KillTimer(g_window, kSpaceTimer);
+    if (g_settings.mode == L"hold" && g_preview_open) {
+      ClosePreview(qpk::ipc::CloseReason::UserRequest);
+    }
     return 1;
   }
   return CallNextHookEx(g_keyboard_hook, code, wparam, lparam);
@@ -76,43 +155,41 @@ LRESULT CALLBACK LowLevelKeyboard(int code, WPARAM wparam, LPARAM lparam) {
 
 LRESULT CALLBACK MessageProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
   switch (message) {
-    case kMsgSpaceDown: {
-      const HWND foreground = GetForegroundWindow();
-      const auto selection = qpk::core::ReadExplorerSelection(foreground);
-      if (!selection || selection->items.empty()) {
-        ShowBalloon(L"先选中一个文件");
-        g_space_down = false;
-        break;
-      }
-      const std::wstring& path = selection->items[static_cast<size_t>(selection->marked_index)];
-      if (!qpk::core::LaunchPreviewHost(path)) ShowBalloon(L"预览窗口启动失败");
+    case kMsgArrow: {
+      if (!g_current_selection || g_current_selection->items.size() < 2) break;
+      const int count = static_cast<int>(g_current_selection->items.size());
+      int index = g_current_selection->marked_index;
+      index = (wparam == VK_LEFT) ? (index - 1 + count) % count : (index + 1) % count;
+      g_current_selection->marked_index = index;
+      const std::wstring& path = g_current_selection->items[static_cast<size_t>(index)];
+      uint32_t seq = 0;
+      qpk::ErrorCode code = qpk::ErrorCode::Ok;
+      g_broker.OpenPreview(path, seq, code);
       break;
     }
-    case kMsgSpaceUp:
-      qpk::core::ClosePreviewHost();
+    case kMsgEscape:
+      ClosePreview(qpk::ipc::CloseReason::UserRequest);
       break;
     case kMsgTray:
       if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU) {
-        HMENU menu = CreatePopupMenu();
-        BuildTrayMenu(menu);
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        SetForegroundWindow(hwnd);
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, cursor.x, cursor.y, 0, hwnd,
-                       nullptr);
-        DestroyMenu(menu);
+        g_tray.ShowContextMenu(hwnd, g_paused);
+      } else if (LOWORD(lparam) == WM_LBUTTONDBLCLK) {
+        OpenDirectory(qpk::core::SettingsDirectory());
       }
       break;
     case WM_COMMAND:
       switch (LOWORD(wparam)) {
-        case 1:
+        case qpk::core::kTrayCmdPause:
           g_paused = !g_paused;
           QPK_LOG_INFO("core", g_paused ? "preview paused" : "preview resumed");
           break;
-        case 2:
-          ShowBalloon(L"设置页将在 1.0 提供");
+        case qpk::core::kTrayCmdSettings:
+          OpenDirectory(qpk::core::SettingsDirectory());
           break;
-        case 3:
+        case qpk::core::kTrayCmdLogs:
+          OpenDirectory(qpk::core::LogDirectory());
+          break;
+        case qpk::core::kTrayCmdExit:
           PostMessageW(hwnd, WM_CLOSE, 0, 0);
           break;
         default:
@@ -120,12 +197,33 @@ LRESULT CALLBACK MessageProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
       }
       break;
     case WM_TIMER:
-      if (wparam == kTimerFocus && qpk::core::IsPreviewHostRunning()) {
-        const HWND foreground = GetForegroundWindow();
-        if (foreground != nullptr && !qpk::core::IsSupportedHostWindow(foreground)) {
-          qpk::core::ClosePreviewHost();
+      if (wparam == kPollTimer) {
+        g_broker.Pump();
+        if (++g_poll_ticks % 5 == 0) g_broker.EnsurePrewarm();
+        if (g_preview_open) {
+          const HWND foreground = GetForegroundWindow();
+          if (foreground != g_foreground_at_open) {
+            ClosePreview(qpk::ipc::CloseReason::FocusLost);
+          } else {
+            CheckSelectionChange(foreground);
+          }
+        }
+      } else if (wparam == kSelectionTimer) {
+        KillTimer(hwnd, kSelectionTimer);
+        ReopenPendingSelection();
+      } else if (wparam == kSpaceTimer) {
+        KillTimer(hwnd, kSpaceTimer);
+        if (g_settings.mode == L"toggle" && g_preview_open) {
+          ClosePreview(qpk::ipc::CloseReason::UserRequest);
+        } else {
+          OpenCurrentSelection();
         }
       }
+      break;
+    case WM_ENDSESSION:
+      ClosePreview(qpk::ipc::CloseReason::CoreShutdown);
+      g_broker.Shutdown();
+      PostQuitMessage(0);
       break;
     case WM_DESTROY:
       PostQuitMessage(0);
@@ -136,20 +234,50 @@ LRESULT CALLBACK MessageProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
   return 0;
 }
 
-void AddTrayIcon(HWND hwnd) {
-  g_tray = {};
-  g_tray.cbSize = sizeof(g_tray);
-  g_tray.hWnd = hwnd;
-  g_tray.uID = kTrayId;
-  g_tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-  g_tray.uCallbackMessage = kMsgTray;
-  g_tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-  wcscpy_s(g_tray.szTip, L"QuickPeek — 空格预览");
-  Shell_NotifyIconW(NIM_ADD, &g_tray);
+int RunDiag(const std::wstring& target) {
+  qpk::core::Broker broker;
+  uint32_t seq = 0;
+  qpk::ErrorCode code = qpk::ErrorCode::Ok;
+  if (!broker.OpenPreview(target, seq, code)) {
+    std::printf("diag: error %d\n", static_cast<int>(code));
+    broker.Shutdown();
+    return 100 + static_cast<int>(code);
+  }
+  uint32_t elapsed_ms = 0;
+  const bool ready = broker.WaitForOutcome(5000, elapsed_ms, code);
+  if (ready) {
+    std::printf("diag: ready %ums\n", elapsed_ms);
+  } else {
+    std::printf("diag: error %d\n", static_cast<int>(code));
+  }
+  broker.Shutdown();
+  return ready ? 0 : 100 + static_cast<int>(code);
 }
 
-void RemoveTrayIcon() {
-  Shell_NotifyIconW(NIM_DELETE, &g_tray);
+int RunDiagBroker() {
+  qpk::core::Broker broker;
+  const uint64_t first_start = GetTickCount64();
+  const bool first = broker.WaitForHello(3000);
+  const uint32_t first_ms = static_cast<uint32_t>(GetTickCount64() - first_start);
+  if (!first) {
+    std::printf("diag: error %d\n", static_cast<int>(broker.LastError()));
+    broker.Shutdown();
+    return 1;
+  }
+  std::printf("diag: broker hello %ums\n", first_ms);
+
+  broker.KillHostsForDiagnostics();
+  const uint64_t restart_start = GetTickCount64();
+  broker.EnsurePrewarm();
+  const bool restarted = broker.WaitForHello(3000);
+  const uint32_t restart_ms = static_cast<uint32_t>(GetTickCount64() - restart_start);
+  if (restarted) {
+    std::printf("diag: broker restart %ums\n", restart_ms);
+  } else {
+    std::printf("diag: error restart %d\n", static_cast<int>(broker.LastError()));
+  }
+  broker.Shutdown();
+  return restarted ? 0 : 1;
 }
 
 }  // namespace
@@ -157,14 +285,33 @@ void RemoveTrayIcon() {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  const std::wstring arg1 = argc > 1 ? argv[1] : L"";
+  const std::wstring arg2 = argc > 2 ? argv[2] : L"";
+
+  g_settings = qpk::core::LoadSettings();
+  const auto log_level = static_cast<qpk::LogLevel>(g_settings.log_level);
+  qpk::Log::Instance().Initialize(L"qpk", log_level);
+
+  if (arg1 == L"--diag") {
+    const int result = arg2.empty() ? 1 : RunDiag(arg2);
+    qpk::Log::Instance().Shutdown();
+    return result;
+  }
+  if (arg1 == L"--diag-broker") {
+    const int result = RunDiagBroker();
+    qpk::Log::Instance().Shutdown();
+    return result;
+  }
+
   HANDLE single_instance = CreateMutexW(nullptr, TRUE, L"Global\\QuickPeek.Core.SingleInstance");
   if (single_instance == nullptr || GetLastError() == ERROR_ALREADY_EXISTS) {
+    qpk::Log::Instance().Shutdown();
     return 0;
   }
 
-  qpk::Log::Instance().Initialize(L"core", qpk::LogLevel::Info);
   QPK_LOG_INFO("core", "starting");
-
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   WNDCLASSEXW window_class{};
@@ -174,20 +321,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   window_class.lpszClassName = L"QuickPeek.MessageWindow";
   RegisterClassExW(&window_class);
 
-  g_message_window = CreateWindowExW(0, L"QuickPeek.MessageWindow", L"QuickPeek", 0, 0, 0, 0, 0,
-                                     HWND_MESSAGE, nullptr, instance, nullptr);
-  if (g_message_window == nullptr) {
+  g_window = CreateWindowExW(0, L"QuickPeek.MessageWindow", L"QuickPeek", 0, 0, 0, 0, 0,
+                             HWND_MESSAGE, nullptr, instance, nullptr);
+  if (g_window == nullptr) {
     QPK_LOG_ERROR("core", "message window creation failed");
     return 1;
   }
 
-  AddTrayIcon(g_message_window);
-  SetTimer(g_message_window, kTimerFocus, 200, nullptr);
+  g_tray.Create(g_window, kMsgTray, instance);
+  SetTimer(g_window, kPollTimer, kPollIntervalMs, nullptr);
+  g_broker.EnsurePrewarm();
 
   g_keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboard, instance, 0);
   if (g_keyboard_hook == nullptr) {
     QPK_LOG_ERROR("core", "low level keyboard hook failed");
-    ShowBalloon(L"全局空格钩子安装失败，可在设置中改用组合热键");
+    g_tray.ShowBalloon(L"全局空格钩子安装失败");
   }
 
   MSG message{};
@@ -197,7 +345,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   }
 
   if (g_keyboard_hook != nullptr) UnhookWindowsHookEx(g_keyboard_hook);
-  RemoveTrayIcon();
+  ClosePreview(qpk::ipc::CloseReason::CoreShutdown);
+  g_broker.Shutdown();
+  g_tray.Destroy();
   qpk::Log::Instance().Shutdown();
   if (single_instance != nullptr) CloseHandle(single_instance);
   CoUninitialize();

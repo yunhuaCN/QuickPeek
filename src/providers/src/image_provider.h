@@ -1,17 +1,25 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
-#include <string>
 #include <vector>
 
 #include "qpk/preview/ipreview_provider.h"
 
 namespace qpk::providers {
 
-// WIC-backed image preview: JPEG, PNG, GIF, BMP, WebP, TIFF, ICO.
-// Skeleton scope: static first frame, fit-to-window, wheel zoom, drag pan.
-// TODO(provider-image): EXIF orientation, animated GIF/WebP, 1/8 downscale for
-// images above 32MP, tiled 100%+ decoding, ICC profile transform.
+struct ImageFrame {
+  std::vector<uint8_t> pixels;  // BGRA, top-down
+  int width = 0;
+  int height = 0;
+  uint32_t delay_ms = 100;
+};
+
+// WIC-backed image preview. The source handle is wrapped in an in-memory
+// IStream adapter; no path string is ever opened. Static first frame, EXIF
+// orientation, downscale for very large images, animated GIF/WebP playback,
+// wheel zoom and drag pan. ICC correction is skipped when the SDK surface
+// does not expose a color-transform entry point.
 class ImageProvider final : public preview::IPreviewProvider {
  public:
   ImageProvider() = default;
@@ -29,15 +37,22 @@ class ImageProvider final : public preview::IPreviewProvider {
   void ReleaseTexture();
 
   preview::IPreviewHost* host_ = nullptr;
-  std::vector<uint8_t> pixels_;
-  int width_ = 0;
-  int height_ = 0;
-  ImTextureID texture_ = nullptr;
   uint32_t seq_ = 0;
+  uint64_t size_ = 0;
+
+  std::vector<ImageFrame> frames_;
+  std::size_t frame_index_ = 0;
+  int texture_frame_ = -1;
+  bool animated_ = false;
+  uint64_t next_frame_tick_ = 0;
+
+  ImTextureID texture_ = 0;
   float zoom_ = 1.0f;
   float pan_x_ = 0.0f;
   float pan_y_ = 0.0f;
   bool dragging_ = false;
+  float last_mouse_x_ = 0.0f;
+  float last_mouse_y_ = 0.0f;
 };
 
 }  // namespace qpk::providers

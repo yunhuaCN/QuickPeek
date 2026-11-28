@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  QuickPeek WiX v3 安装包骨架（未接入 CI 自动打包）。
+
+  需要在正式打包前处理的占位项：
+    1. UpgradeCode：替换为产品专属的固定 GUID；同一产品的所有版本必须保持一致。
+    2. Component/@Guid：每个永久组件分配固定 GUID；按用户安装可使用 GUID 占位。
+    3. File/@Source：指向实际构建产物目录（示例为 release 预设）。
+    4. 可选的开机启动注册表项未在本骨架中启用，需要时再追加 Component。
+
+  本骨架不注册文件关联，不把 QuickPeek 设为默认看图 / 看 PDF 工具。
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+
+  <Product Id="*"
+           Name="QuickPeek"
+           Language="1033"
+           Version="0.1.0"
+           Manufacturer="QuickPeek"
+           UpgradeCode="PUT-UPGRADE-GUID-HERE">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perUser"
+             Description="QuickPeek space-bar file preview" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of QuickPeek is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLDIR" Name="QuickPeek">
+
+          <Component Id="CoreExe" Guid="PUT-COMPONENT-GUID-HERE">
+            <File Id="CoreExeFile"
+                  Source="..\build\release\src\core\QuickPeek.Core.exe"
+                  KeyPath="yes" />
+          </Component>
+
+          <Component Id="HostExe" Guid="PUT-COMPONENT-GUID-HERE">
+            <File Id="HostExeFile"
+                  Source="..\build\release\src\host\QuickPeek.Host.exe"
+                  KeyPath="yes" />
+          </Component>
+
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="PUT-COMPONENT-GUID-HERE">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="QuickPeek"
+                  Description="Space-bar file preview"
+                  Target="[INSTALLDIR]QuickPeek.Core.exe"
+                  WorkingDirectory="INSTALLDIR" />
+        <RegistryKey Root="HKCU" Key="Software\QuickPeek">
+          <RegistryValue Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="MainFeature" Title="QuickPeek" Level="1">
+      <ComponentRef Id="CoreExe" />
+      <ComponentRef Id="HostExe" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+  </Product>
+</Wix>

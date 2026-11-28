@@ -6,4 +6,4 @@ qpk_add_module(qpk_common
 )
 
 target_include_directories(qpk_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(qpk_common PUBLIC advapi32)
+target_link_libraries(qpk_common PUBLIC advapi32 shell32 shlwapi)

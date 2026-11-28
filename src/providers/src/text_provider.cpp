@@ -4,67 +4,102 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <cwctype>
+#include <limits>
+#include <string>
 
-#include "qpk/common/log.h"
+#include "qpk/common/error_code.h"
 #include "qpk/common/strings.h"
+#include "detail/syntax.h"
 
 namespace qpk::providers {
 namespace {
 
-constexpr const wchar_t* kTextExtensions[] = {
-    L"txt",  L"log",  L"md",   L"json", L"xml",  L"yaml", L"yml",  L"ini",  L"csv",
-    L"tsv",  L"toml", L"cfg",  L"conf", L"cmake", L"gradle", L"ts",  L"tsx",  L"js",
-    L"jsx",  L"py",   L"java", L"c",    L"cpp",  L"cc",   L"h",    L"hpp",  L"go",
-    L"rs",   L"sql",  L"sh",   L"bat",  L"ps1",  L"kt",   L"swift", L"m",   L"mm",
-    L"cs",   L"vb",   L"php",  L"rb",   L"lua",  L"r",    L"dart", L"vue",  L"html",
-    L"htm",  L"css",  L"scss", L"less", L"dockerfile", L"gitignore", L"env",
-};
+constexpr uint64_t kFullReadLimit = 8ull * 1024 * 1024;
+constexpr uint64_t kMemoryMapLimit = 512ull * 1024 * 1024;
+constexpr size_t kChunkBytes = 2ull * 1024 * 1024;
+constexpr size_t kProbeBytes = 64ull * 1024;
+constexpr float kLineHeight = 19.0f;
+constexpr float kGutter = 52.0f;
+constexpr float kPad = 10.0f;
+constexpr float kFontSize = 14.0f;
 
-constexpr size_t kMaxReadBytes = 8u * 1024u * 1024u;
-
-bool IsTextExtension(const std::wstring& extension) {
-  if (extension.empty()) return false;
-  for (const wchar_t* candidate : kTextExtensions) {
-    if (IEquals(extension, candidate)) return true;
-  }
-  return false;
+std::string ReadHead(HANDLE file, uint64_t size, uint64_t budget) {
+  std::string out;
+  if (file == nullptr || size == 0 || budget == 0) return out;
+  const DWORD read_size = static_cast<DWORD>(std::min<uint64_t>(size, budget));
+  out.resize(read_size);
+  SetFilePointerEx(file, {}, nullptr, FILE_BEGIN);
+  DWORD done = 0;
+  if (!ReadFile(file, out.data(), read_size, &done, nullptr)) return {};
+  out.resize(done);
+  return out;
 }
 
-bool IsValidUtf8(const uint8_t* data, size_t size) {
-  size_t bad = 0;
-  size_t i = 0;
-  while (i < size) {
-    const uint8_t c = data[i];
-    if (c < 0x80) {
-      ++i;
-      continue;
-    }
-    int extra = 0;
-    if ((c & 0xE0) == 0xC0) extra = 1;
-    else if ((c & 0xF0) == 0xE0) extra = 2;
-    else if ((c & 0xF8) == 0xF0) extra = 3;
-    else { ++bad; ++i; continue; }
+std::string MapHead(HANDLE file, uint64_t size) {
+  std::string out;
+  HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  if (mapping == nullptr) return ReadHead(file, size, kChunkBytes);
 
-    if (i + static_cast<size_t>(extra) >= size) { ++bad; break; }
-    for (int k = 1; k <= extra; ++k) {
-      if ((data[i + k] & 0xC0) != 0x80) { ++bad; break; }
-    }
-    i += static_cast<size_t>(extra) + 1;
+  const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+  if (view != nullptr) {
+    const size_t copy = static_cast<size_t>(std::min<uint64_t>(size, kChunkBytes));
+    out.assign(static_cast<const char*>(view), copy);
+    UnmapViewOfFile(view);
   }
-  return bad * 100 <= size;  // ≤ 1% invalid tolerated
+  CloseHandle(mapping);
+  return out;
 }
 
-std::string ToUtf8(const std::vector<uint8_t>& bytes, const std::string& encoding) {
-  if (encoding == "GB18030") {
-    const int wide_len = MultiByteToWideChar(54936, 0, bytes.data(), static_cast<int>(bytes.size()),
-                                             nullptr, 0);
-    if (wide_len <= 0) return {};
-    std::wstring wide(static_cast<size_t>(wide_len), L'\0');
-    MultiByteToWideChar(54936, 0, bytes.data(), static_cast<int>(bytes.size()), wide.data(), wide_len);
-    return WideToUtf8(wide);
+std::wstring EncodingLabel(TextEncoding encoding) {
+  switch (encoding) {
+    case TextEncoding::Utf8:
+      return L"UTF-8";
+    case TextEncoding::Utf8Bom:
+      return L"UTF-8 BOM";
+    case TextEncoding::Utf16Le:
+      return L"UTF-16 LE";
+    case TextEncoding::Utf16Be:
+      return L"UTF-16 BE";
+    case TextEncoding::Utf32Le:
+      return L"UTF-32 LE";
+    case TextEncoding::Utf32Be:
+      return L"UTF-32 BE";
+    case TextEncoding::Gb18030:
+      return L"GB18030";
+    case TextEncoding::Latin1:
+      return L"Latin-1";
   }
-  return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  return L"UTF-8";
+}
+
+void SplitLines(const std::wstring& wide, std::vector<std::wstring>& lines) {
+  std::wstring current;
+  for (wchar_t ch : wide) {
+    if (ch == L'\n') {
+      if (!current.empty() && current.back() == L'\r') current.pop_back();
+      lines.push_back(std::move(current));
+      current.clear();
+    } else if (ch == L'\t') {
+      current.append(L"    ");
+    } else {
+      current.push_back(ch);
+    }
+  }
+  if (!current.empty()) {
+    if (current.back() == L'\r') current.pop_back();
+    lines.push_back(std::move(current));
+  }
+}
+
+bool CaseContains(const std::wstring& haystack, const std::wstring& needle) {
+  if (needle.empty()) return false;
+  auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                        [](wchar_t a, wchar_t b) {
+                          return std::towlower(static_cast<wint_t>(a)) ==
+                                 std::towlower(static_cast<wint_t>(b));
+                        });
+  return it != haystack.end();
 }
 
 }  // namespace
@@ -73,116 +108,149 @@ bool TextProvider::CanHandle(const preview::PreviewRequest& request) {
   return IsTextExtension(request.extension);
 }
 
-void TextProvider::Open(const preview::PreviewRequest& request, preview::IPreviewHost& host) {
+void TextProvider::Open(const preview::PreviewRequest& request,
+                         preview::IPreviewHost& host) {
   Close();
   host_ = &host;
+  seq_ = request.seq;
   size_ = request.size;
-  scroll_px_ = 0.0;
+  language_ = request.extension;
+  scroll_y_ = scroll_x_ = 0.0;
+  lightweight_ = false;
 
-  std::vector<uint8_t> bytes;
-  SetFilePointer(request.file, 0, nullptr, FILE_BEGIN);
-  const DWORD budget = static_cast<DWORD>(std::min<uint64_t>(request.size, kMaxReadBytes));
-  if (budget == 0) {
-    host.ReportError(ErrorCode::CorruptFile, L"空文件");
+  if (request.file == nullptr) {
+    host.ReportError(qpk::ErrorCode::CorruptFile, L"缺少文件句柄");
     return;
   }
-  bytes.resize(budget);
-  DWORD read = 0;
-  if (!ReadFile(request.file, bytes.data(), budget, &read, nullptr) || read == 0) {
-    host.ReportError(ErrorCode::AccessDenied, L"读取失败");
-    return;
-  }
-  bytes.resize(read);
-  truncated_ = request.size > kMaxReadBytes;
 
-  encoding_ = "UTF-8";
-  if (bytes.size() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
-    encoding_ = "UTF-8";
-    bytes.erase(bytes.begin(), bytes.begin() + 3);
-  } else if (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
-    encoding_ = "UTF-16LE";
-    bytes.erase(bytes.begin(), bytes.begin() + 2);
-  } else if (!IsValidUtf8(bytes.data(), bytes.size())) {
-    encoding_ = "GB18030";
-  }
-
-  std::string utf8;
-  if (encoding_ == "UTF-16LE") {
-    // Convert UTF-16LE to UTF-8.
-    const size_t chars = bytes.size() / 2;
-    std::wstring wide(chars, L'\0');
-    std::memcpy(wide.data(), bytes.data(), chars * 2);
-    utf8 = WideToUtf8(wide);
+  std::string bytes;
+  if (request.size <= kFullReadLimit) {
+    bytes = ReadHead(request.file, request.size, request.size);
+  } else if (request.size <= kMemoryMapLimit) {
+    bytes = MapHead(request.file, request.size);
+    lightweight_ = bytes.size() < request.size;
   } else {
-    utf8 = ToUtf8(bytes, encoding_);
+    bytes = ReadHead(request.file, request.size, kChunkBytes);
+    lightweight_ = true;
   }
-  if (utf8.empty()) {
-    host.ReportError(ErrorCode::CorruptFile, L"无法解码文本");
+
+  if (bytes.empty()) {
+    host.ReportError(qpk::ErrorCode::CorruptFile, L"空文件");
     return;
   }
 
-  lines_.clear();
-  size_t start = 0;
-  for (size_t i = 0; i < utf8.size(); ++i) {
-    if (utf8[i] == '\n') {
-      size_t end = i;
-      if (end > start && utf8[end - 1] == '\r') --end;
-      lines_.push_back(utf8.substr(start, end - start));
-      start = i + 1;
-    }
-  }
-  if (start < utf8.size()) lines_.push_back(utf8.substr(start));
+  const std::string probe = bytes.substr(0, std::min(bytes.size(), kProbeBytes));
+  const EncodingProbe probe_result = DetectEncoding(probe);
+  encoding_ = probe_result.encoding;
 
-  const std::wstring status = encoding_ + L" · " + std::to_wstring(lines_.size()) + L" 行";
+  const std::wstring wide = DecodeToWide(bytes, encoding_);
+  SplitLines(wide, lines_);
+
+  if (request.seq != seq_) return;
+
+  std::wstring status = EncodingLabel(encoding_) + L" · " +
+                        std::to_wstring(lines_.size()) + L" 行";
+  if (lightweight_) status += L" · 文件较大，仅显示开头";
   host.SetStatus(status, 1.0f);
   host.RequestRepaint();
 }
 
 void TextProvider::Render(ImDrawList* draw_list, const preview::Rect& content) {
-  if (lines_.empty()) return;
+  if (host_ == nullptr) return;
+  if (lines_.empty()) {
+    ImFont* font = ImGui::GetFont();
+    const std::string hint = "空文件";
+    draw_list->AddText(font, kFontSize, ImVec2(content.x + kPad, content.y + kPad),
+                       IM_COL32(160, 164, 176, 255), hint.c_str());
+    return;
+  }
 
-  const float line_height = 19.0f;
-  const float gutter = 52.0f;
-  const float pad = 10.0f;
   const int total = static_cast<int>(lines_.size());
-  const int visible = static_cast<int>(std::ceil(content.h / line_height)) + 2;
-  int first = static_cast<int>(scroll_px_ / line_height);
+  const int visible = static_cast<int>(std::ceil(content.h / kLineHeight)) + 2;
+  int first = static_cast<int>(scroll_y_ / kLineHeight);
   first = std::clamp(first, 0, std::max(0, total - 1));
+
+  const HighlightSpec* spec = SpecForExtension(language_);
+  ImFont* font = ImGui::GetFont();
 
   draw_list->PushClipRect(ImVec2(content.x, content.y),
                           ImVec2(content.x + content.w, content.y + content.h), true);
 
-  const float base_y = content.y - static_cast<float>(scroll_px_ - first * line_height);
-  ImFont* font = ImGui::GetFont();
-  const float font_size = 14.0f;
-
   for (int i = first; i < std::min(total, first + visible); ++i) {
-    const float y = base_y + static_cast<float>(i - first) * line_height;
-    const std::string number = std::to_string(i + 1);
-    draw_list->AddText(font, font_size, ImVec2(content.x + pad, y),
-                       IM_COL32(120, 120, 130, 255), number.c_str());
-    draw_list->AddText(font, font_size, ImVec2(content.x + gutter, y),
-                       IM_COL32(230, 232, 236, 255), lines_[static_cast<size_t>(i)].c_str());
+    const float y = content.y + static_cast<float>(i - first) * kLineHeight;
+
+    if (i == match_line_) {
+      draw_list->AddRectFilled(ImVec2(content.x, y),
+                               ImVec2(content.x + content.w, y + kLineHeight),
+                               IM_COL32(60, 90, 140, 90));
+    }
+
+    const std::wstring number = std::to_wstring(i + 1);
+    draw_list->AddText(font, kFontSize, ImVec2(content.x + kPad, y),
+                       IM_COL32(120, 120, 130, 255),
+                       qpk::WideToUtf8(number).c_str());
+
+    const std::wstring& line = lines_[static_cast<size_t>(i)];
+    std::vector<HighlightSegment> segments = TokenizeLine(line, spec);
+    float cursor = content.x + kGutter - static_cast<float>(scroll_x_);
+    for (const HighlightSegment& segment : segments) {
+      const std::string utf8 = qpk::WideToUtf8(segment.text);
+      draw_list->AddText(font, kFontSize, ImVec2(cursor, y), segment.color, utf8.c_str());
+      cursor += font->CalcTextSizeA(kFontSize, FLT_MAX, 0.0f, utf8.c_str()).x;
+    }
   }
+
   draw_list->PopClipRect();
 }
 
 bool TextProvider::OnInput(const preview::InputEvent& event) {
-  if (event.type != preview::InputEvent::Type::MouseWheel) return false;
+  if (host_ == nullptr) return false;
 
-  const float line_height = 19.0f;
-  const double max_scroll = std::max(0.0, static_cast<double>(lines_.size()) * line_height - 200.0);
-  scroll_px_ -= static_cast<double>(event.wheel) * line_height * 3.0;
-  scroll_px_ = std::clamp(scroll_px_, 0.0, max_scroll);
+  if (event.type == preview::InputEvent::Type::MouseWheel) {
+    const double max_scroll =
+        std::max(0.0, static_cast<double>(lines_.size()) * kLineHeight - 200.0);
+    scroll_y_ -= static_cast<double>(event.wheel) * kLineHeight * 3.0;
+    scroll_y_ = std::clamp(scroll_y_, 0.0, max_scroll);
+    host_->RequestRepaint();
+    return true;
+  }
+  return false;
+}
+
+void TextProvider::SetFindQuery(std::wstring query) {
+  find_query_ = std::move(query);
+  match_line_ = -1;
+  if (find_query_.empty() || lines_.empty()) return;
+
+  const size_t cap = std::min(lines_.size(), static_cast<size_t>(50000));
+  for (size_t i = 0; i < cap; ++i) {
+    if (CaseContains(lines_[i], find_query_)) {
+      match_line_ = static_cast<int>(i);
+      scroll_y_ = static_cast<double>(i) * kLineHeight;
+      break;
+    }
+  }
   if (host_ != nullptr) host_->RequestRepaint();
-  return true;
+}
+
+void TextProvider::JumpToLine(int line) {
+  if (lines_.empty()) return;
+  const int clamped = std::clamp(line, 1, static_cast<int>(lines_.size()));
+  scroll_y_ = static_cast<double>(clamped - 1) * kLineHeight;
+  if (host_ != nullptr) host_->RequestRepaint();
 }
 
 void TextProvider::Close() {
   lines_.clear();
   host_ = nullptr;
-  scroll_px_ = 0.0;
-  truncated_ = false;
+  scroll_y_ = scroll_x_ = 0.0;
+  lightweight_ = false;
+  match_line_ = -1;
+  find_query_.clear();
+}
+
+preview::ProviderPtr CreateTextProvider() {
+  return std::make_unique<TextProvider>();
 }
 
 }  // namespace qpk::providers

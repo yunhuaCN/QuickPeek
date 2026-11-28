@@ -3,14 +3,17 @@
 #include <string>
 #include <string_view>
 
+#include "qpk/common/error_code.h"
+
 namespace qpk {
 
 enum class LogLevel { Error = 0, Warning = 1, Info = 2, Debug = 3 };
 
-// Minimal file logger. Rules from the product privacy promise:
+// Minimal file logger. Privacy rules from the product promise:
 //  - never log file content
-//  - never log a full path; log "<redacted:\hash\ext>" instead
-// Log location: %LOCALAPPDATA%\QuickPeek\logs\quickpeek.log
+//  - never log a full path or a file name; only extension + a short hash tag
+//  - no network calls, no telemetry
+// Log location: %LOCALAPPDATA%\QuickPeek\logs\qpk-YYYYMMDD.log
 class Log {
  public:
   static Log& Instance();
@@ -20,7 +23,13 @@ class Log {
   LogLevel MinLevel() const { return min_level_; }
   void Shutdown();
 
-  void Write(LogLevel level, std::string_view module, std::string_view message);
+  // Structured fields are optional and empty by default; the line only emits
+  // what the caller supplied. No path or content may appear in `message`
+  // either: route anything file-related through RedactPath().
+  void Write(LogLevel level, std::string_view module, std::string_view message,
+             ErrorCode code = ErrorCode::Ok, std::string_view ext = {},
+             std::string_view file_hash = {}, uint32_t elapsed_ms = 0,
+             std::string_view msg_type = {});
   void Flush();
 
   Log(const Log&) = delete;
@@ -35,8 +44,13 @@ class Log {
   LogLevel min_level_ = LogLevel::Warning;
 };
 
-// Path redaction helper: returns e.g. "<file:3f2a…1b.jpg>".
+// Privacy-safe file tag: extension plus a hash of the first 64 KB of content
+// (falls back to a hash of the path when the file cannot be opened). The tag
+// never contains the path or the file name.
 std::string RedactPath(const wchar_t* path);
+
+// FNV-1a over the first 64 KB of the file; empty string when unreadable.
+std::string HashFileContent(const wchar_t* path);
 
 void LogMessage(LogLevel level, std::string_view module, std::string_view message);
 

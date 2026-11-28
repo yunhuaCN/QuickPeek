@@ -1,6 +1,8 @@
 #include "qpk/common/strings.h"
 
 #include <windows.h>
+
+#include <algorithm>
 #include <cwctype>
 
 namespace qpk {
@@ -33,7 +35,11 @@ std::wstring ToLower(std::wstring_view text) {
 }
 
 bool IEquals(std::wstring_view a, std::wstring_view b) {
-  return _wcsicmp(std::wstring(a).c_str(), std::wstring(b).c_str()) == 0;
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+  }
+  return true;
 }
 
 std::wstring ExtensionOf(const std::wstring& file_name) {
