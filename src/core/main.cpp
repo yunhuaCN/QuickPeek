@@ -6,7 +6,9 @@
 #include <objbase.h>
 #include <shellapi.h>
 
+#include <cstdint>
 #include <cstdio>
+#include <cwchar>
 #include <optional>
 #include <string>
 
@@ -254,6 +256,27 @@ int RunDiag(const std::wstring& target) {
   return ready ? 0 : 100 + static_cast<int>(code);
 }
 
+int RunDiagSelection(HWND target) {
+  if (target == nullptr) target = GetForegroundWindow();
+  wchar_t class_name[256]{};
+  GetClassNameW(target, class_name, static_cast<int>(std::size(class_name)));
+  std::printf("selection: hwnd=%p class=%ls\n", target, class_name);
+  std::printf("selection: supported=%d passthrough=%d\n",
+              qpk::core::IsSupportedHostWindow(target) ? 1 : 0,
+              qpk::core::ShouldPassThroughKeyboard(target) ? 1 : 0);
+
+  const auto selection = qpk::core::ReadExplorerSelection(target);
+  if (!selection || selection->items.empty()) {
+    std::printf("selection: none\n");
+    return 1;
+  }
+  std::printf("selection: items=%zu marked=%d\n", selection->items.size(),
+              selection->marked_index);
+  std::printf("selection: current=%ls\n",
+              selection->items[static_cast<size_t>(selection->marked_index)].c_str());
+  return 0;
+}
+
 int RunDiagBroker() {
   qpk::core::Broker broker;
   const uint64_t first_start = GetTickCount64();
@@ -301,6 +324,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   }
   if (arg1 == L"--diag-broker") {
     const int result = RunDiagBroker();
+    qpk::Log::Instance().Shutdown();
+    return result;
+  }
+  if (arg1 == L"--diag-selection") {
+    HWND target = nullptr;
+    if (!arg2.empty()) {
+      target = reinterpret_cast<HWND>(
+          static_cast<uintptr_t>(std::wcstoull(arg2.c_str(), nullptr, 0)));
+    }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const int result = RunDiagSelection(target);
+    CoUninitialize();
     qpk::Log::Instance().Shutdown();
     return result;
   }

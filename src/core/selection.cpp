@@ -42,20 +42,57 @@ std::wstring ClassNameOf(HWND hwnd) {
   return buffer;
 }
 
-// Reads the filesystem path of the folder-view item at `index`.
-std::wstring PathOfItem(IFolderView2* view, int index) {
-  PITEMID_CHILD pidl = nullptr;
-  if (FAILED(view->Item(index, &pidl)) || pidl == nullptr) return {};
+// The shell hands out child windows (ShellTabWindowClass / SHELLDLL_DefView)
+// while GetForegroundWindow returns the top-level frame. Compare roots.
+HWND RootOf(HWND hwnd) {
+  if (hwnd == nullptr) return nullptr;
+  HWND root = GetAncestor(hwnd, GA_ROOT);
+  return root != nullptr ? root : hwnd;
+}
+
+// Reads the filesystem path of a child PIDL that is relative to `folder`.
+// IFolderView2::Item returns child PIDLs, so SHCreateItemFromIDList (which
+// expects an absolute PIDL) would resolve every item against the desktop.
+std::wstring PathOfChild(IShellFolder* folder, PCUITEMID_CHILD pidl) {
+  if (folder == nullptr || pidl == nullptr) return {};
   ComPtr<IShellItem> item;
   std::wstring path;
-  if (SUCCEEDED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&item))) && item != nullptr) {
+  if (SUCCEEDED(SHCreateItemWithParent(nullptr, folder, pidl, IID_PPV_ARGS(&item))) &&
+      item != nullptr) {
     wchar_t* name = nullptr;
     if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name)) && name != nullptr) {
       path.assign(name);
       CoTaskMemFree(name);
     }
   }
+  return path;
+}
+
+std::wstring PathOfItem(IFolderView2* view, IShellFolder* folder, int index) {
+  PITEMID_CHILD pidl = nullptr;
+  if (FAILED(view->Item(index, &pidl)) || pidl == nullptr) return {};
+  std::wstring path = PathOfChild(folder, pidl);
   CoTaskMemFree(pidl);
+  return path;
+}
+
+// The marked item is the one the shell considers current; when it is not set
+// (single selection driven by accessibility or a fresh view), fall back to the
+// first selected item so the user still gets a preview.
+std::wstring SelectedPath(IShellView* view, IShellFolder* folder) {
+  if (view == nullptr) return {};
+  ComPtr<IEnumIDList> selection;
+  if (FAILED(view->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&selection))) ||
+      selection == nullptr) {
+    return {};
+  }
+  PITEMID_CHILD pidl = nullptr;
+  ULONG fetched = 0;
+  std::wstring path;
+  if (selection->Next(1, &pidl, &fetched) == S_OK && pidl != nullptr) {
+    path = PathOfChild(folder, pidl);
+    CoTaskMemFree(pidl);
+  }
   return path;
 }
 
@@ -80,9 +117,9 @@ std::optional<SelectionResult> ReadExplorerSelection(HWND foreground) {
   long count = 0;
   if (FAILED(shell_windows->get_Count(&count)) || count <= 0) return std::nullopt;
 
-  // Match the foreground window by its owning shell view instead of passing
-  // the HWND through FindWindowSW: that API carries the handle in a `long`,
-  // which truncates a 64-bit HWND.
+  // Match the foreground frame against the shell window that owns it. The
+  // shell exposes child handles, so both sides are reduced to their root.
+  const HWND foreground_root = RootOf(foreground);
   ComPtr<IShellBrowser> browser;
   for (long i = 0; i < count; ++i) {
     VARIANT index{};
@@ -101,16 +138,32 @@ std::optional<SelectionResult> ReadExplorerSelection(HWND foreground) {
       continue;
     }
 
-    ComPtr<IShellView> shell_view;
-    if (FAILED(candidate->QueryActiveShellView(&shell_view)) || shell_view == nullptr) continue;
-
-    ComPtr<IOleWindow> ole_window;
-    if (SUCCEEDED(shell_view.As(&ole_window))) {
-      HWND view_hwnd = nullptr;
-      if (SUCCEEDED(ole_window->GetWindow(&view_hwnd)) && view_hwnd == foreground) {
-        browser = candidate;
-        break;
+    HWND candidate_root = nullptr;
+    ComPtr<IOleWindow> browser_window;
+    if (SUCCEEDED(candidate.As(&browser_window))) {
+      HWND browser_hwnd = nullptr;
+      if (SUCCEEDED(browser_window->GetWindow(&browser_hwnd))) {
+        candidate_root = RootOf(browser_hwnd);
       }
+    }
+
+    // Desktop and some hosts expose the view window instead of a browser
+    // window; fall back to the active view when the browser handle is empty.
+    ComPtr<IShellView> shell_view;
+    if (candidate_root == nullptr && SUCCEEDED(candidate->QueryActiveShellView(&shell_view)) &&
+        shell_view != nullptr) {
+      ComPtr<IOleWindow> view_window;
+      if (SUCCEEDED(shell_view.As(&view_window))) {
+        HWND view_hwnd = nullptr;
+        if (SUCCEEDED(view_window->GetWindow(&view_hwnd))) {
+          candidate_root = RootOf(view_hwnd);
+        }
+      }
+    }
+
+    if (candidate_root != nullptr && candidate_root == foreground_root) {
+      browser = candidate;
+      break;
     }
   }
   if (browser == nullptr) return std::nullopt;
@@ -123,11 +176,16 @@ std::optional<SelectionResult> ReadExplorerSelection(HWND foreground) {
   ComPtr<IFolderView2> folder_view;
   if (FAILED(shell_view.As(&folder_view)) || folder_view == nullptr) return std::nullopt;
 
-  SelectionResult result;
-  int marked = 0;
-  if (SUCCEEDED(folder_view->GetSelectionMarkedItem(&marked)) && marked >= 0) {
-    result.marked_index = marked;
+  ComPtr<IShellFolder> folder;
+  if (FAILED(folder_view->GetFolder(IID_PPV_ARGS(&folder))) || folder == nullptr) {
+    return std::nullopt;
   }
+
+  SelectionResult result;
+  int marked = -1;
+  folder_view->GetSelectionMarkedItem(&marked);
+  std::wstring selected_path = SelectedPath(shell_view.Get(), folder.Get());
+  if (selected_path.empty() && marked < 0) return std::nullopt;
 
   int view_count = 0;
   if (FAILED(folder_view->ItemCount(SVGIO_ALLVIEW, &view_count)) || view_count <= 0) {
@@ -135,12 +193,18 @@ std::optional<SelectionResult> ReadExplorerSelection(HWND foreground) {
   }
   // Only neighbours for arrow-key navigation are needed; keep the list small.
   view_count = (std::min)(view_count, 4096);
+  int marked_position = -1;
   for (int i = 0; i < view_count; ++i) {
-    std::wstring path = PathOfItem(folder_view.Get(), i);
-    if (!path.empty()) result.items.push_back(std::move(path));
+    std::wstring path = PathOfItem(folder_view.Get(), folder.Get(), i);
+    if (path.empty()) continue;  // virtual item (This PC, Control Panel, ...)
+    const bool is_marked = (i == marked) ||
+                           (!selected_path.empty() &&
+                            _wcsicmp(path.c_str(), selected_path.c_str()) == 0);
+    if (is_marked && marked_position < 0) marked_position = static_cast<int>(result.items.size());
+    result.items.push_back(std::move(path));
   }
-  if (result.items.empty()) return std::nullopt;
-  if (result.marked_index >= static_cast<int>(result.items.size())) result.marked_index = 0;
+  if (result.items.empty() || marked_position < 0) return std::nullopt;
+  result.marked_index = marked_position;
   return result;
 }
 
